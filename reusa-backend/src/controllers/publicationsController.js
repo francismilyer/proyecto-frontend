@@ -163,7 +163,13 @@ exports.create = async (req, res, next) => {
       req.body.imagen ||
       (Array.isArray(req.body.images) ? req.body.images[0] : null) ||
       null;
-
+    const MAX_BASE64_LENGTH = 20 * 1024 * 1024; // ~15 MB en archivo binario
+    if (typeof image_url === "string" && image_url.length > MAX_BASE64_LENGTH) {
+      return res.status(413).json({
+        message: "La imagen excede el tamaño máximo de 15 MB. Selecciona una imagen más ligera.",
+      });
+    }
+    
     if (!title || !description) {
       console.log("CREATE PUBLICATION FALTAN DATOS:", {
         title,
