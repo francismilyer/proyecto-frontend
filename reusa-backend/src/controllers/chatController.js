@@ -1,39 +1,65 @@
 const pool = require("../config/db");
 
-async function assertParticipant(conversationId, userId) {
-  const [rows] = await pool.query(
-    "SELECT * FROM conversations WHERE id = ? AND (donor_id = ? OR receiver_id = ?)",
-    [conversationId, userId, userId]
-  );
-  return rows[0] || null;
-}
-
 // GET /api/conversations
 exports.getConversations = async (req, res, next) => {
   try {
     const userId = req.user.id;
 
-    const [rows] = await pool.query(
-      `SELECT c.*,
+    const [convs] = await pool.query(
+      `SELECT c.id,
+              c.publication_id,
+              c.donor_id,
+              c.receiver_id,
+              c.receiver_id AS recipient_id,
+              c.updated_at,
               p.title AS publication_title,
-              p.image_url AS publication_image,
               p.status AS publication_status,
-              CASE WHEN c.donor_id = ? THEN u_rec.id ELSE u_don.id END AS other_user_id,
-              CASE WHEN c.donor_id = ? THEN u_rec.name ELSE u_don.name END AS other_user_name,
-              CASE WHEN c.donor_id = ? THEN u_rec.is_releader ELSE u_don.is_releader END AS other_user_is_releader,
-              (SELECT body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message,
-              (SELECT created_at FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
-              (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.sender_id <> ? AND m.is_read = FALSE) AS unread_count
+              ud.name AS donor_nickname,
+              ur.name AS recipient_nickname,
+              (SELECT COUNT(*)
+               FROM messages m
+               WHERE m.conversation_id = c.id
+                 AND m.sender_id <> ?
+                 AND m.is_read = 0) AS unread_count
        FROM conversations c
        JOIN publications p ON p.id = c.publication_id
-       JOIN users u_don ON u_don.id = c.donor_id
-       JOIN users u_rec ON u_rec.id = c.receiver_id
+       JOIN users ud ON ud.id = c.donor_id
+       JOIN users ur ON ur.id = c.receiver_id
        WHERE c.donor_id = ? OR c.receiver_id = ?
-       ORDER BY COALESCE(last_message_at, c.updated_at) DESC`,
-      [userId, userId, userId, userId, userId, userId]
+       ORDER BY c.updated_at DESC, c.id DESC`,
+      [userId, userId, userId]
     );
 
-    res.json(rows);
+    if (convs.length === 0) {
+      return res.json([]);
+    }
+
+    const convIds = convs.map((c) => c.id);
+    const [allMessages] = await pool.query(
+      `SELECT id, conversation_id, sender_id, body, is_read, created_at
+       FROM messages
+       WHERE conversation_id IN (?)
+       ORDER BY id ASC`,
+      [convIds]
+    );
+
+    const messagesByConv = {};
+    for (const msg of allMessages) {
+      if (!messagesByConv[msg.conversation_id]) {
+        messagesByConv[msg.conversation_id] = [];
+      }
+      messagesByConv[msg.conversation_id].push(msg);
+    }
+
+    const result = convs.map((c) => ({
+      ...c,
+      unread_count: Number(c.unread_count || 0),
+      re_points_reward: 30,
+      is_active: c.publication_status !== "ENTREGADO",
+      messages: messagesByConv[c.id] || [],
+    }));
+
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -43,18 +69,16 @@ exports.getConversations = async (req, res, next) => {
 exports.getUnreadCount = async (req, res, next) => {
   try {
     const userId = req.user.id;
-
-    const [[row]] = await pool.query(
-      `SELECT COUNT(*) AS unreadCount
+    const [rows] = await pool.query(
+      `SELECT COUNT(*) AS total
        FROM messages m
        JOIN conversations c ON c.id = m.conversation_id
        WHERE (c.donor_id = ? OR c.receiver_id = ?)
          AND m.sender_id <> ?
-         AND m.is_read = FALSE`,
+         AND m.is_read = 0`,
       [userId, userId, userId]
     );
-
-    res.json({ unreadCount: Number(row.unreadCount || 0) });
+    res.json({ unread_count: Number(rows[0]?.total || 0) });
   } catch (err) {
     next(err);
   }
@@ -64,22 +88,14 @@ exports.getUnreadCount = async (req, res, next) => {
 exports.getMessages = async (req, res, next) => {
   try {
     const { conversationId } = req.params;
-    const conv = await assertParticipant(conversationId, req.user.id);
-
-    if (!conv) {
-      return res.status(403).json({ message: "No tienes acceso a esta conversación" });
-    }
-
-    const [messages] = await pool.query(
-      `SELECT m.*, u.name AS sender_name
-       FROM messages m
-       JOIN users u ON u.id = m.sender_id
-       WHERE m.conversation_id = ?
-       ORDER BY m.created_at ASC, m.id ASC`,
+    const [rows] = await pool.query(
+      `SELECT id, conversation_id, sender_id, body, is_read, created_at
+       FROM messages
+       WHERE conversation_id = ?
+       ORDER BY id ASC`,
       [conversationId]
     );
-
-    res.json(messages);
+    res.json(rows);
   } catch (err) {
     next(err);
   }
@@ -89,31 +105,25 @@ exports.getMessages = async (req, res, next) => {
 exports.sendMessage = async (req, res, next) => {
   try {
     const { conversationId } = req.params;
-    const { body } = req.body;
+    const senderId = req.user.id;
+    const body = (req.body.body || req.body.text || req.body.message || "").trim();
 
-    if (!body || !body.trim()) {
-      return res.status(400).json({ message: "El mensaje no puede estar vacío" });
-    }
-
-    const conv = await assertParticipant(conversationId, req.user.id);
-    if (!conv) {
-      return res.status(403).json({ message: "No tienes acceso a esta conversación" });
+    if (!body) {
+      return res.status(400).json({ message: "El mensaje no puede estar vacío." });
     }
 
     const [result] = await pool.query(
-      "INSERT INTO messages (conversation_id, sender_id, body) VALUES (?, ?, ?)",
-      [conversationId, req.user.id, body.trim()]
+      "INSERT INTO messages (conversation_id, sender_id, body, is_read) VALUES (?, ?, ?, 0)",
+      [conversationId, senderId, body]
     );
 
-    await pool.query("UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [
-      conversationId,
-    ]);
+    await pool.query(
+      "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      [conversationId]
+    );
 
     const [rows] = await pool.query(
-      `SELECT m.*, u.name AS sender_name
-       FROM messages m
-       JOIN users u ON u.id = m.sender_id
-       WHERE m.id = ?`,
+      "SELECT id, conversation_id, sender_id, body, is_read, created_at FROM messages WHERE id = ?",
       [result.insertId]
     );
 
@@ -127,18 +137,14 @@ exports.sendMessage = async (req, res, next) => {
 exports.markAsRead = async (req, res, next) => {
   try {
     const { conversationId } = req.params;
-    const conv = await assertParticipant(conversationId, req.user.id);
-
-    if (!conv) {
-      return res.status(403).json({ message: "No tienes acceso a esta conversación" });
-    }
+    const userId = req.user.id;
 
     await pool.query(
-      "UPDATE messages SET is_read = TRUE WHERE conversation_id = ? AND sender_id <> ? AND is_read = FALSE",
-      [conversationId, req.user.id]
+      "UPDATE messages SET is_read = 1 WHERE conversation_id = ? AND sender_id <> ?",
+      [conversationId, userId]
     );
 
-    res.json({ message: "Mensajes marcados como leídos" });
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }

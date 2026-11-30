@@ -1,11 +1,12 @@
-const router = require("express").Router();
-const chatCtrl = require("../controllers/chatController");
+const express = require("express");
+const router = express.Router();
+const chatController = require("../controllers/chatController");
 const { requireAuth } = require("../middlewares/auth");
 
-router.get("/conversations", requireAuth, chatCtrl.getConversations);
-router.get("/conversations/unread-count", requireAuth, chatCtrl.getUnreadCount);
-router.get("/conversations/:conversationId/messages", requireAuth, chatCtrl.getMessages);
-router.post("/conversations/:conversationId/messages", requireAuth, chatCtrl.sendMessage);
-router.post("/conversations/:conversationId/read", requireAuth, chatCtrl.markAsRead);
+router.get(["/", "/conversations"], requireAuth, chatController.getConversations);
+router.get(["/unread-count", "/conversations/unread-count"], requireAuth, chatController.getUnreadCount);
+router.get(["/:conversationId/messages", "/conversations/:conversationId/messages"], requireAuth, chatController.getMessages);
+router.post(["/:conversationId/messages", "/conversations/:conversationId/messages"], requireAuth, chatController.sendMessage);
+router.post(["/:conversationId/read", "/conversations/:conversationId/read"], requireAuth, chatController.markAsRead);
 
 module.exports = router;
